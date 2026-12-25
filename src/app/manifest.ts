@@ -1,0 +1,22 @@
+import type { MetadataRoute } from "next";
+
+export default function manifest(): MetadataRoute.Manifest {
+  return {
+    name: "PlainDoc — Document Simplifier",
+    short_name: "PlainDoc",
+    description:
+      "Turn any PDF, Word doc, spreadsheet, slide deck, image, or web link into clear, structured understanding.",
+    start_url: "/",
+    display: "standalone",
+    background_color: "#faf9f6",
+    theme_color: "#1c1917",
+    icons: [
+      {
+        src: "/icon.svg",
+        sizes: "any",
+        type: "image/svg+xml",
+        purpose: "any",
+      },
+    ],
+  };
+}

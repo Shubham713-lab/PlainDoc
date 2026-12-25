@@ -1,0 +1,329 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model (PlainDoc)
+// ===============================================================
+//
+// Collection: users/{userId}
+// Document ID: Firebase Auth UID (must equal request.auth.uid)
+// Access: Owner-only read/write/delete (contains PII: email, displayName)
+// Fields (all optional):
+//   - displayName: string (0..120 chars)
+//   - email: string (empty string or valid email, max 254 chars)
+//   - defaultMode: string enum ('eli5' | 'plain' | 'executive' | 'study')
+//   - defaultLanguage: string (1..60 chars)
+//   - updatedAt: timestamp or ISO 8601 date string
+//
+// Collection: users/{userId}/documents/{docId}
+// Document ID: client document ID (1..150 chars)
+// Access: Owner-only read/list/create/update/delete
+// Fields:
+//   - title: string (required, 1..300 chars)
+//   - activeMode: string enum ('eli5' | 'plain' | 'executive' | 'study') (required)
+//   - activeLanguage: string (required, 1..60 chars)
+//   - updatedAt: timestamp or ISO 8601 date string (required)
+//   - entryType: string enum ('document' | 'comparison') (optional)
+//   - isSamplePreview: bool (optional)
+//   - document: map (optional, max 30 top-level keys) - IngestedDocument JSON
+//   - simplifications: map (optional, max 50 top-level keys) - keyed by `${mode}:${language}`
+//   - chatMessages: list (optional, max 500 items) - ChatMessage[]
+//   - comparison: map (optional, max 20 top-level keys) - saved comparison payload
+//
+// Collection: users/{userId}/docMeta/{docId}
+// Document ID: matches user document ID (1..150 chars)
+// Access: Owner-only read/list/create/update/delete
+// Fields (all optional):
+//   - checkedActions: map (max 500 entries)
+//   - notes: string (0..50000 chars)
+//   - customActions: list (max 200 items)
+//   - updatedAt: timestamp or ISO 8601 date string
+//
+// Collection: shares/{shareId}
+// Document ID: opaque share token/ID (1..150 chars)
+// Access:
+//   - get: public ONLY when resource.data.revoked == false, OR owner
+//   - list: authenticated owner ONLY (must query with ownerId == request.auth.uid; no public enumeration)
+//   - create: authenticated owner only (revoked must be false)
+//   - update: authenticated owner only (ownerId, createdAt, kind immutable)
+//   - delete: authenticated owner only
+// Fields:
+//   - ownerId: string (required, immutable, must equal request.auth.uid on create, 1..128 chars)
+//   - kind: string enum ('document' | 'comparison') (required, immutable)
+//   - title: string (required, 1..300 chars)
+//   - language: string (required, 1..60 chars)
+//   - mode: string (optional, 1..40 chars)
+//   - payload: map (required, max 50 top-level keys) - shared document/comparison snapshot
+//   - revoked: bool (required, must be false on create)
+//   - createdAt: timestamp or ISO 8601 date string (required, immutable)
+//
+// Note: Default deny catch-all rejects all other paths.
+// Note: Firestore enforces a 1 MiB maximum document size natively.
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request comes from a signed-in user
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the signed-in user matches the given path userId
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the signed-in user owns the existing document via ownerId
+    function isShareOwner() {
+      return isAuthenticated() && resource != null && resource.data.ownerId == request.auth.uid;
+    }
+
+    // Ensure ownerId on create matches the authenticated caller
+    function ownerIdUnchanged() {
+      return request.resource.data.ownerId == request.auth.uid;
+    }
+
+    // Ensure ownerId on update cannot be reassigned
+    function ownerIdNotModified() {
+      return request.resource.data.ownerId == resource.data.ownerId;
+    }
+
+    // Ensure required fields exist in the resulting document
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Enforce strict schema with no unexpected/extraneous fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Protect immutable fields from modification on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate document ID length bounds
+    function isValidDocId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 150;
+    }
+
+    // Validate email format (RFC-practical bound + pattern)
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // Validate ISO 8601 date string format (format-only; prefer timestamp where possible)
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+        dateStr.size() >= 19 &&
+        dateStr.size() <= 40 &&
+        dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})?$");
+    }
+
+    // Accept either native Firestore timestamp or ISO 8601 string
+    function isValidTimestampOrDateString(value) {
+      return value is timestamp || isValidDateString(value);
+    }
+
+    // Validate optional timestamp or ISO 8601 string
+    function isValidOptionalTimestampOrDateString(data, field) {
+      return !(field in data) || isValidTimestampOrDateString(data[field]);
+    }
+
+    // Validate required string within length bounds
+    function isValidString(value, minLen, maxLen) {
+      return value is string && value.size() >= minLen && value.size() <= maxLen;
+    }
+
+    // Validate optional string within length bounds
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || isValidString(data[field], minLen, maxLen);
+    }
+
+    // Validate required map with top-level key count limit
+    function isValidMap(value, maxKeys) {
+      return value is map && value.size() <= maxKeys;
+    }
+
+    // Validate optional map with top-level key count limit
+    function isValidOptionalMap(data, field, maxKeys) {
+      return !(field in data) || isValidMap(data[field], maxKeys);
+    }
+
+    // Validate required list with item count limit
+    function isValidList(value, maxSize) {
+      return value is list && value.size() <= maxSize;
+    }
+
+    // Validate optional list with item count limit
+    function isValidOptionalList(data, field, maxSize) {
+      return !(field in data) || isValidList(data[field], maxSize);
+    }
+
+    // Validate PlainDoc simplification mode enum
+    function isValidMode(mode) {
+      return mode is string && mode in ['eli5', 'plain', 'executive', 'study'];
+    }
+
+    // ===============================================================
+    // Domain Validators (invoked in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidUserProfile(data) {
+      return hasOnlyAllowedFields([
+          'displayName',
+          'email',
+          'defaultMode',
+          'defaultLanguage',
+          'updatedAt'
+        ]) &&
+        isValidOptionalString(data, 'displayName', 0, 120) &&
+        (!('email' in data) || data.email == '' || isValidEmail(data.email)) &&
+        (!('defaultMode' in data) || isValidMode(data.defaultMode)) &&
+        isValidOptionalString(data, 'defaultLanguage', 1, 60) &&
+        isValidOptionalTimestampOrDateString(data, 'updatedAt');
+    }
+
+    function isValidDocumentEntry(data) {
+      return hasOnlyAllowedFields([
+          'title',
+          'entryType',
+          'activeMode',
+          'activeLanguage',
+          'updatedAt',
+          'document',
+          'simplifications',
+          'chatMessages',
+          'comparison',
+          'isSamplePreview'
+        ]) &&
+        hasRequiredFields(['title', 'activeMode', 'activeLanguage', 'updatedAt']) &&
+        isValidString(data.title, 1, 300) &&
+        (!('entryType' in data) || (data.entryType is string && data.entryType in ['document', 'comparison'])) &&
+        isValidMode(data.activeMode) &&
+        isValidString(data.activeLanguage, 1, 60) &&
+        isValidTimestampOrDateString(data.updatedAt) &&
+        (!('isSamplePreview' in data) || data.isSamplePreview is bool) &&
+        isValidOptionalMap(data, 'document', 30) &&
+        isValidOptionalMap(data, 'simplifications', 50) &&
+        isValidOptionalList(data, 'chatMessages', 500) &&
+        isValidOptionalMap(data, 'comparison', 20);
+    }
+
+    function isValidDocMeta(data) {
+      return hasOnlyAllowedFields([
+          'checkedActions',
+          'notes',
+          'customActions',
+          'updatedAt'
+        ]) &&
+        isValidOptionalMap(data, 'checkedActions', 500) &&
+        isValidOptionalString(data, 'notes', 0, 50000) &&
+        isValidOptionalList(data, 'customActions', 200) &&
+        isValidOptionalTimestampOrDateString(data, 'updatedAt');
+    }
+
+    function isValidShare(data) {
+      return hasOnlyAllowedFields([
+          'ownerId',
+          'kind',
+          'title',
+          'language',
+          'mode',
+          'payload',
+          'revoked',
+          'createdAt'
+        ]) &&
+        hasRequiredFields([
+          'ownerId',
+          'kind',
+          'title',
+          'language',
+          'payload',
+          'revoked',
+          'createdAt'
+        ]) &&
+        isValidString(data.ownerId, 1, 128) &&
+        data.kind is string && data.kind in ['document', 'comparison'] &&
+        isValidString(data.title, 1, 300) &&
+        isValidString(data.language, 1, 60) &&
+        isValidOptionalString(data, 'mode', 1, 40) &&
+        isValidMap(data.payload, 50) &&
+        data.revoked is bool &&
+        isValidTimestampOrDateString(data.createdAt);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. User profiles (PII - strictly owner-only)
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidUserProfile(request.resource.data);
+      allow update: if isOwner(userId) && isValidUserProfile(request.resource.data);
+      allow delete: if isOwner(userId);
+
+      // 2. Saved simplified documents & comparisons (owner-only)
+      match /documents/{docId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          isValidDocId(docId) &&
+          isValidDocumentEntry(request.resource.data);
+        allow update: if isOwner(userId) &&
+          isValidDocumentEntry(request.resource.data);
+        allow delete: if isOwner(userId);
+      }
+
+      // 3. Per-document checklist state, notes, and custom actions (owner-only)
+      match /docMeta/{docId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          isValidDocId(docId) &&
+          isValidDocMeta(request.resource.data);
+        allow update: if isOwner(userId) &&
+          isValidDocMeta(request.resource.data);
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // 4. Revocable read-only share links
+    match /shares/{shareId} {
+      // Single-document lookup allowed publicly ONLY when not revoked, or by the owner
+      allow get: if resource != null &&
+        (resource.data.revoked == false || isShareOwner());
+
+      // Collection listing restricted strictly to the authenticated owner querying their own shares
+      // (aligns with composite index: ownerId ASC, createdAt DESC)
+      allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+
+      // Owner creates an active (non-revoked) share snapshot
+      allow create: if isAuthenticated() &&
+        isValidDocId(shareId) &&
+        ownerIdUnchanged() &&
+        request.resource.data.revoked == false &&
+        isValidShare(request.resource.data);
+
+      // Owner may update share metadata or toggle revocation; ownership, creation time & kind are immutable
+      allow update: if isShareOwner() &&
+        ownerIdNotModified() &&
+        areImmutableFieldsUnchanged(['ownerId', 'createdAt', 'kind']) &&
+        isValidShare(request.resource.data);
+
+      // Owner may permanently delete their share link
+      allow delete: if isShareOwner();
+    }
+
+    // 5. Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
